@@ -1,0 +1,328 @@
+const Core = (() => {
+
+const uid = () => Math.random().toString(36).slice(2, 10);
+const clone = o => JSON.parse(JSON.stringify(o));
+
+/* ---------- DATA-01: миграции ---------- */
+function migrate(pack) {
+  if (!pack || typeof pack !== 'object') throw new Error('Не JSON-пак');
+  if (!pack.schemaVersion) pack.schemaVersion = 1;
+  // v1 — единственная версия; новые поля доливаются без потерь
+  pack.statDefs = pack.statDefs || {};
+  pack.rules = Object.assign({ rollCaps: { hit: 1, wound: 1, save: 1 }, maxDepth: 3 }, pack.rules || {});
+  for (const k of ['keywords', 'objects', 'dolls', 'characters']) pack[k] = pack[k] || [];
+  pack.roster = Object.assign({ charIds: [], limits: { points: 1000, maxChars: 10, maxDup: 3 } }, pack.roster || {});
+  for (const o of pack.objects) { o.mods = o.mods || []; o.keywords = o.keywords || []; o.deleted = !!o.deleted; }
+  return pack;
+}
+
+/* ---------- EXPR: безопасный мини-язык ----------
+   числа, имена статов, + - * / ( ), сравнения >= <= > < = !=,
+   has("Кейворд"), slot("arm#1"), and/or. Без eval. */
+function evalExpr(src, ctx) {
+  if (typeof src === 'number') return src;
+  if (src == null || String(src).trim() === '') return 0;
+  const s = String(src);
+  let i = 0;
+  const skip = () => { while (i < s.length && /\s/.test(s[i])) i++; };
+  function peek() { skip(); return s[i]; }
+  function eat(t) { skip(); if (s.startsWith(t, i)) { i += t.length; return true; } return false; }
+  function primary() {
+    skip();
+    if (eat('(')) { const v = orExpr(); if (!eat(')')) throw new Error('Expr: нет )'); return v; }
+    if (eat('-')) return -primary();
+    const m = /^[0-9]+(\.[0-9]+)?/.exec(s.slice(i));
+    if (m) { i += m[0].length; return parseFloat(m[0]); }
+    const idm = /^[A-Za-zА-Яа-яЁё_][\wА-Яа-яЁё#.]*/.exec(s.slice(i));
+    if (idm) {
+      const name = idm[0]; i += name.length; skip();
+      if (eat('(')) {
+        let arg = '';
+        if (peek() === '"' || peek() === "'") { const q = s[i++]; while (i < s.length && s[i] !== q) arg += s[i++]; i++; }
+        else { while (i < s.length && s[i] !== ')') arg += s[i++]; }
+        if (!eat(')')) throw new Error('Expr: нет )');
+        if (name === 'has') return ctx.keywords.has(arg.toLowerCase()) ? 1 : 0;
+        if (name === 'slot') return ctx.slots[arg] ? 1 : 0;
+        throw new Error('Expr: неизвестная функция ' + name);
+      }
+      if (name === 'true') return 1; if (name === 'false') return 0;
+      if (name in ctx.stats) return ctx.stats[name];
+      throw new Error('Expr: неизвестное имя ' + name);
+    }
+    throw new Error('Expr: неожиданный символ в «' + s + '»');
+  }
+  function mul() { let v = primary(); for (;;) { if (eat('*')) v *= primary(); else if (eat('/')) v /= primary(); else return v; } }
+  function add() { let v = mul(); for (;;) { if (eat('+')) v += mul(); else if (eat('-')) v -= mul(); else return v; } }
+  function cmp() {
+    let v = add();
+    for (const [t, f] of [['>=', (a, b) => a >= b], ['<=', (a, b) => a <= b], ['!=', (a, b) => a != b], ['>', (a, b) => a > b], ['<', (a, b) => a < b], ['=', (a, b) => a == b]])
+      if (eat(t)) { const r = add(); return f(v, r) ? 1 : 0; }
+    return v;
+  }
+  function andExpr() { let v = cmp(); while (eat('and') || eat('&&')) v = (v && cmp()) ? 1 : 0; return v; }
+  function orExpr() { let v = andExpr(); while (eat('or') || eat('||')) v = (v || andExpr()) ? 1 : 0; return v; }
+  const v = orExpr(); skip();
+  if (i < s.length) throw new Error('Expr: хвост «' + s.slice(i) + '»');
+  return v;
+}
+
+/* ---------- MOD-01..07: движок пересчёта ---------- */
+const LAYER = { set: 1, add: 2, improve: 2, worsen: 2, mul: 3 };
+
+// применение списка модов к одному числовому значению, с трассировкой
+function applyMods(base, mods, def, ctx, warnings) {
+  const dir = def && def.direction === 'lowerBetter' ? -1 : 1;
+  const trace = [{ source: 'База', op: 'base', value: base, delta: 0 }];
+  let value = base;
+  // стек-политики: unique/highest по источнику+цели
+  const seen = new Map();
+  const usable = [];
+  for (const m of mods) {
+    const key = m.sourceId + '|' + m.target;
+    const pol = m.stack || 'stack';
+    if (pol === 'unique' && seen.has(key)) { trace.push({ source: m.source, op: m.op, value: m.value, rejected: true, reason: 'unique: уже применён' }); continue; }
+    if (pol === 'highest' && seen.has(key)) {
+      const prev = seen.get(key);
+      if (Math.abs(numOf(m.value, ctx)) <= Math.abs(numOf(prev.value, ctx))) { trace.push({ source: m.source, op: m.op, value: m.value, rejected: true, reason: 'highest: есть более сильный' }); continue; }
+      prev.rejected = true; prev.reason = 'highest: заменён более сильным';
+    }
+    seen.set(key, m); usable.push(m);
+    trace.push(m);
+  }
+  const order = { set: 1, add: 2, improve: 2, worsen: 2, mul: 3 };
+  const sorted = usable.filter(m => !m.rejected).sort((a, b) => (order[a.op] || 2) - (order[b.op] || 2) || (b.priority || 0) - (a.priority || 0));
+  let setDone = null;
+  for (const m of sorted) {
+    let v;
+    try { v = numOf(m.value, ctx); } catch (e) { m.rejected = true; m.reason = e.message; continue; }
+    if (m.cond) {
+      try { if (!evalExpr(m.cond, ctx)) { m.rejected = true; m.reason = 'условие ложно: ' + m.cond; continue; } }
+      catch (e) { m.rejected = true; m.reason = e.message; continue; }
+    }
+    const before = value;
+    if (m.op === 'set') {
+      if (setDone && (m.priority || 0) <= (setDone.priority || 0)) { m.rejected = true; m.reason = 'конфликт SET: приоритет ниже'; if (warnings) warnings.push('Конфликт SET на «' + m.target + '»: ' + m.source); continue; }
+      if (setDone) { setDone.rejected = true; setDone.reason = 'конфликт SET: приоритет ниже'; }
+      setDone = m; value = v;
+    }
+    else if (m.op === 'add') value += v;
+    else if (m.op === 'improve') value += dir * Math.abs(v);
+    else if (m.op === 'worsen') value -= dir * Math.abs(v);
+    else if (m.op === 'mul') value *= v;
+    m.delta = round2(value - before); m.result = value;
+  }
+  if (def) {
+    const min = def.min, max = def.max;
+    if (min != null && value < min) { trace.push({ source: 'Кап поля', op: 'clamp', delta: round2(min - value), reason: 'min ' + min }); value = min; }
+    if (max != null && value > max) { trace.push({ source: 'Кап поля', op: 'clamp', delta: round2(max - value), reason: 'max ' + max }); value = max; }
+  }
+  return { value: round2(value), trace };
+}
+const round2 = v => Math.round(v * 100) / 100;
+function numOf(v, ctx) { const r = evalExpr(v, ctx); if (typeof r !== 'number' || !isFinite(r)) throw new Error('не число'); return r; }
+
+/* сбор контекста и модов персонажа, полный пересчёт */
+function computeCharacter(pack, ch) {
+  const t0 = performance.now();
+  const profile = pack.objects.find(o => o.id === ch.profileId && !o.deleted);
+  const warnings = [];
+  const stats = {}, traces = {}, base = {};
+  for (const [k, d] of Object.entries(pack.statDefs)) { base[k] = profile ? (profile.stats?.[k] ?? d.min ?? 0) : (d.min ?? 0); stats[k] = base[k]; }
+  const kwSet = new Set(); const kwList = []; const abilities = []; const weapons = []; const equipment = [];
+  const slotFilled = {};
+  const allMods = []; // {target,op,value,scope,cond,source,sourceId,priority,stack,zonePath,modeName}
+  const pushMods = (mods, source, sourceId, zonePath, priority, modeName) => {
+    for (const m of mods || []) allMods.push({ ...m, source, sourceId: m.sourceId || sourceId, priority: m.priority ?? priority ?? 0, zonePath, modeName });
+  };
+  const addKw = (name, param, source, zonePath, modeName) => {
+    const def = pack.keywords.find(k => k.name.toLowerCase() === name.toLowerCase() || (k.aliases || []).some(a => a.toLowerCase() === name.toLowerCase()));
+    // гранты применяются на каждое вхождение (два ствола с Rapid Fire = два бонуса)
+    if (def) for (const g of def.grants || []) pushMods(substMods(g.mods || [g], param), 'Кейворд ' + def.name + (param != null ? ' (' + param + ')' : '') + ' @ ' + source, 'kw:' + def.id + '@' + (zonePath || '') + ':' + (modeName || ''), zonePath || '', 0, modeName);
+    const key = name.toLowerCase() + (param != null ? ':' + param : '');
+    if (kwSet.has(key)) return;
+    kwSet.add(key); kwSet.add(name.toLowerCase());
+    kwList.push({ name, param, source });
+    if (def && (def.grants || []).length) abilities.push({ name: def.name + (param != null ? ' (' + param + ')' : ''), text: subX(def.text, param), mods: [], source: 'Кейворд ' + def.name, granted: true });
+  };
+  if (profile) {
+    (profile.keywords || []).forEach(k => addKw(k.name, k.param, profile.name));
+    (profile.abilities || []).forEach(a => { const ab = pack.objects.find(o => o.id === a && o.type === 'ability'); if (ab) abilities.push({ ...ab, source: ab.name }); });
+  }
+  if (profile) pushMods(profile.mods, profile.name, profile.id, '');
+  // обход кукол
+  const visit = (node, path, dollName, depth) => {
+    if (depth > pack.rules.maxDepth + 1) { warnings.push('Превышен лимит глубины: ' + path); return; }
+    slotFilled[path] = !!node.item;
+    if (!node.item) { for (const c of node.children || []) visit(c, path + '.' + c.id, dollName, depth + 1); return; }
+    const obj = pack.objects.find(o => o.id === node.item.itemId && !o.deleted);
+    if (!obj) { warnings.push('Потерян предмет в ' + path); return; }
+    const label = obj.name + ' — ' + pathLabel(pack, path);
+    equipment.push({ path, doll: dollName, obj, ghost: !!node.item.ghost });
+    if (node.item.ghost) return;
+    (obj.keywords || []).forEach(k => addKw(k.name, k.param, label, path));
+    pushMods(obj.mods, label, obj.id + '@' + path, path, obj.priority);
+    for (const aid of obj.grantAbilities || []) { const ab = pack.objects.find(o => o.id === aid && o.type === 'ability' && !o.deleted); if (ab) { abilities.push({ ...ab, source: label, granted: true }); pushMods(ab.mods, ab.name + ' (от ' + label + ')', ab.id + '@' + path, path); } }
+    if (obj.type === 'weapon') {
+      weapons.push({ obj, path, label, doll: dollName });
+      for (const md of obj.modes || []) for (const k of md.keywords || []) addKw(k.name, k.param, label + ' · ' + md.name, path, md.name);
+    }
+    for (const c of node.children || []) visit(c, path + '.' + c.id, dollName, depth + 1);
+  };
+  for (const d of ch.dolls || []) {
+    const tpl = pack.dolls.find(x => x.id === d.dollId);
+    for (const s of d.slots || []) visit(s, s.id, tpl ? tpl.name : d.dollId, 1);
+  }
+  for (const a of abilities) if (!a.granted) pushMods(a.mods, a.name, a.id + '@ab', '');
+  // контекст: условия смотрят на базовые статы + кейворды + слоты (детерминизм)
+  const ctx = { stats: base, keywords: kwSet, slots: slotFilled };
+  // MOD: статы профиля (scope profile или zone, weapon:self исключаем)
+  for (const k of Object.keys(pack.statDefs)) {
+    const mods = allMods.filter(m => m.target === 'stat:' + k && m.scope !== 'weapon:self');
+    const r = applyMods(base[k], mods.map(m => ({ ...m })), pack.statDefs[k], ctx, warnings);
+    stats[k] = r.value; traces[k] = r.trace;
+  }
+  // броски (MOD-03, капы из rules)
+  const rolls = {};
+  for (const rk of ['hit', 'wound', 'save']) {
+    const cap = pack.rules.rollCaps[rk] ?? 1;
+    const mods = allMods.filter(m => m.target === 'roll:' + rk).map(m => ({ ...m }));
+    let sum = 0; const tr = [{ source: 'База', op: 'base', value: 0, delta: 0 }];
+    for (const m of mods) {
+      let v = 0; try { v = numOf(m.value, ctx); } catch (e) { m.rejected = true; m.reason = e.message; }
+      if (m.op === 'worsen') v = -Math.abs(v);
+      if (!m.rejected) sum += v;
+      m.delta = v; tr.push(m);
+    }
+    let val = sum;
+    if (val > cap) { tr.push({ source: 'Кап броска', op: 'clamp', delta: cap - val, reason: 'кап +' + cap }); val = cap; }
+    if (val < -cap) { tr.push({ source: 'Кап броска', op: 'clamp', delta: -cap - val, reason: 'кап −' + cap }); val = -cap; }
+    rolls[rk] = { value: val, trace: tr };
+  }
+  // оружие: все режимы + weapon:self и зональные моды предков
+  const weaponRows = weapons.map(w => {
+    const modes = (w.obj.modes && w.obj.modes.length ? w.obj.modes : [w.obj]);
+    return {
+      ...w, modes: modes.map(mode => {
+        const st = {};
+        const modeName = mode.name || '—';
+        for (const f of ['A', 'S', 'AP', 'D']) {
+          const b = mode[f] ?? 0;
+          const mods = allMods.filter(m => m.target === 'stat:' + f &&
+            (!m.modeName || m.modeName === modeName) &&
+            (m.scope === 'weapon:self' ? m.zonePath === w.path : (m.scope || '').startsWith('zone:') && w.path.startsWith(m.scope.slice(5))));
+          const def = { direction: f === 'AP' ? 'lowerBetter' : 'higherBetter', min: f === 'A' ? 1 : undefined };
+          st[f] = applyMods(b, mods.map(m => ({ ...m })), def, ctx, warnings);
+        }
+        return { name: modeName, range: mode.range ?? w.obj.range ?? '—', skill: mode.skill ?? w.obj.skill ?? '—', keywords: mode.keywords || w.obj.keywords || [], stats: st };
+      })
+    };
+  });
+  // очки
+  let points = profile?.points || 0;
+  for (const e of equipment) if (!e.ghost) points += e.obj.points || 0;
+  return { stats, base, traces, rolls, keywords: kwList, abilities, weapons: weaponRows, equipment, points, warnings, ms: round2(performance.now() - t0) };
+}
+function subX(text, p) { return String(text || '').replace(/\bX\b/g, p != null ? p : 'X'); }
+function substMods(mods, p) { return mods.map(m => ({ ...m, value: typeof m.value === 'string' ? m.value.replace(/\bX\b/g, p) : m.value })); }
+function pathLabel(pack, path) {
+  return path.split('.').map(seg => { const m = /^([a-zа-яё]+)#(\d+)$/i.exec(seg); return m ? ({ arm: 'рука', leg: 'нога', head: 'голова', torso: 'торс', pouch: 'подсумок', implant: 'имплант', weapon: 'оружие', gear: 'снаряжение' }[m[1]] || m[1]) + ' №' + m[2] : seg; }).join(' → ');
+}
+
+/* ---------- DOLL: инвентари ---------- */
+function instSlot(z) { return { id: z.id, label: z.label, accepts: z.accepts || [], capacity: z.capacity ?? 1, excludeGroup: z.excludeGroup || '', item: null, children: [], _def: z.id }; }
+function instDoll(dollId, tpl) { return { dollId, slots: tpl.zones.map(instSlot) }; }
+function itemKind(o) { return o.type === 'weapon' ? 'weapon' : (o.itemKind || 'gear'); }
+// валидация надевания (DOLL-04/05/08)
+function canEquip(pack, ch, dollIdx, slotPath, obj) {
+  const d = ch.dolls[dollIdx];
+  const { node, parent } = findSlot(d, slotPath);
+  if (!node) return { ok: false, why: 'Слот не найден' };
+  if (node.item && !node.item.ghost) return { ok: false, why: 'Слот занят: ' + node.item.itemId };
+  if (node.item && node.item.ghost) return { ok: false, why: 'Слот занят двуручным оружием (' + node.item.ghost + ')' };
+  const kind = itemKind(obj);
+  const kwOk = (obj.keywords || []).some(k => node.accepts.includes('kw:' + k.name));
+  if (node.accepts.length && !node.accepts.includes(kind) && !node.accepts.includes(obj.type) && !kwOk)
+    return { ok: false, why: 'Слот принимает: ' + node.accepts.join(', ') + '; предмет: ' + kind };
+  if (node.excludeGroup) {
+    for (const e of iterItems(d)) {
+      const eo = e.node.item && !e.node.item.ghost ? pack.objects.find(o => o.id === e.node.item.itemId) : null;
+      if (eo && eo.excludeGroup === node.excludeGroup && e.path !== slotPath) return { ok: false, why: 'Группа «' + node.excludeGroup + '» уже занята: ' + eo.name };
+    }
+  }
+  // та же группа на самих слотах (шлем ИЛИ капюшон в одном head-слоте уже покрыт занятостью)
+  const depth = slotPath.split('.').length;
+  if (depth > pack.rules.maxDepth) return { ok: false, why: 'Лимит глубины ' + pack.rules.maxDepth };
+  // DOLL-08 цикл: слот, принимающий конкретно этот же предмет (id:/self), запрещён;
+  // совпадение вида (implant в implant) допустимо и ограничено лимитом глубины
+  if ((obj.grantsSlots || []).some(g => (g.accepts || []).includes('self') || (g.accepts || []).includes('id:' + obj.id)))
+    return { ok: false, why: 'Цикл: предмет породил бы слот, принимающий сам себя' };
+  // двуручное
+  if (obj.twoHanded) {
+    const sib = (parent ? parent.children : d.slots).filter(s => /^arm#\d+$/.test(s.id) && s !== node);
+    const free = sib.find(s => !s.item);
+    if (!sib.length || !free) return { ok: false, why: 'Двуручное: нужна вторая свободная рука' };
+  }
+  return { ok: true };
+}
+function findSlot(d, path) {
+  const segs = path.split('.');
+  let node = d.slots.find(s => s.id === segs[0]), parent = null;
+  for (let i = 1; i < segs.length && node; i++) { parent = node; node = (node.children || []).find(s => s.id === segs[i]); }
+  return { node, parent };
+}
+function* iterItems(d) {
+  const walk = function* (n, path) {
+    if (n.item && !n.item.ghost) yield { node: n, obj: null, path };
+    for (const c of n.children || []) yield* walk(c, path + '.' + c.id);
+  };
+  for (const s of d.slots) yield* walk(s, s.id);
+}
+function equip(pack, ch, dollIdx, slotPath, obj) {
+  const v = canEquip(pack, ch, dollIdx, slotPath, obj);
+  if (!v.ok) return v;
+  const d = ch.dolls[dollIdx];
+  const { node, parent } = findSlot(d, slotPath);
+  node.item = { itemId: obj.id };
+  // grantsSlots (DOLL-07): предмет инстанциирует дочерние слоты
+  const kindCount = {};
+  node.children = (obj.grantsSlots || []).map(g => { const k = g.kind || 'slot'; kindCount[k] = (kindCount[k] || 0) + 1; return { id: k + '#' + kindCount[k], label: g.label, accepts: g.accepts || [], capacity: g.capacity ?? 1, excludeGroup: g.excludeGroup || '', item: null, children: [] }; });
+  if (obj.twoHanded) {
+    const sib = (parent ? parent.children : d.slots).filter(s => /^arm#\d+$/.test(s.id) && s !== node);
+    const free = sib.find(s => !s.item);
+    free.item = { itemId: obj.id, ghost: slotPath };
+  }
+  return { ok: true };
+}
+function unequip(ch, dollIdx, slotPath) {
+  const d = ch.dolls[dollIdx];
+  const { node, parent } = findSlot(d, slotPath);
+  if (!node || !node.item) return;
+  if (node.item.ghost) { // снятие призрака = снятие оригинала
+    const orig = findSlot(d, node.item.ghost).node;
+    return unequip(ch, dollIdx, node.item.ghost);
+  }
+  // снять призраков, ссылающихся на этот слот
+  for (const s of d.slots) if (s.item && s.item.ghost === slotPath) s.item = null;
+  const removed = countItems(node);
+  node.item = null; node.children = []; // поддерево с содержимым — никаких сирот
+  return removed;
+}
+function countItems(node) { let n = node.item && !node.item.ghost ? 1 : 0; for (const c of node.children || []) n += countItems(c); return n; }
+
+/* ---------- ROST ---------- */
+function rosterInfo(pack) {
+  const chars = pack.roster.charIds.map(id => pack.characters.find(c => c.id === id)).filter(Boolean);
+  const rows = chars.map(c => ({ ch: c, calc: computeCharacter(pack, c) }));
+  const total = rows.reduce((s, r) => s + r.calc.points, 0);
+  const issues = [];
+  const L = pack.roster.limits;
+  if (L.points && total > L.points) issues.push('Превышен лимит очков: ' + total + ' / ' + L.points);
+  if (L.maxChars && chars.length > L.maxChars) issues.push('Слишком много персонажей: ' + chars.length + ' / ' + L.maxChars);
+  const cnt = {};
+  chars.forEach(c => cnt[c.profileId] = (cnt[c.profileId] || 0) + 1);
+  for (const [pid, n] of Object.entries(cnt)) if (L.maxDup && n > L.maxDup) { const p = pack.objects.find(o => o.id === pid); issues.push('Дубликаты «' + (p ? p.name : pid) + '»: ' + n + ' / ' + L.maxDup); }
+  return { rows, total, issues };
+}
+
+return { uid, clone, migrate, evalExpr, applyMods, computeCharacter, instDoll, canEquip, equip, unequip, findSlot, countItems, rosterInfo, itemKind, pathLabel, subX };
+})();
